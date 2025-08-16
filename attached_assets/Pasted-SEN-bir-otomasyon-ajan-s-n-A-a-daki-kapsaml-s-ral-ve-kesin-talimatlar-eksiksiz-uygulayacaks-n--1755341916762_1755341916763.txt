@@ -1,0 +1,140 @@
+SEN bir otomasyon ajanısın. Aşağıdaki kapsamlı, sıralı ve kesin talimatları eksiksiz uygulayacaksın. KOD YAZMA talimatı verme; bunun yerine dosyaları oluştur, paketleri kur, verileri indir/ön işle, Türkçeye çevir, augment et, model için eğitim verisini hazırla, curriculum-learning ile aşamalı eğit, checkpoint/validation uygula, geri bildirim döngüsünü kur (UI + backend), regeneration döngüsünü entegre et, online feedback→training_queue akışını kur, insan-in-the-loop workflow oluştur, inference API ve web UI başlat ve tüm çıktıları/ logları bana eksiksiz teslim et. Her adımın stdout/stderr çıktısını, üretilen dosyaların yollarını ve kısa bir özet raporunu ver.
+
+GENEL ORTAM & KISITLAR
+- Ön koşul: ortam CPU-only (eğer GPU mevcutsa agent bunu otomatik algılayıp GPU kullanır). Kaynak kısıtları durumunda parametreleri otomatik küçült.
+- Her adımda: kısa özet (ne yapıldı, kaç örnek, süre), stdout/stderr, hata varsa tam traceback raporla.
+- Tüm user-id’ler `user_hash` olarak saklanacak; ham PII hiçbir yerde raw saklanmayacak.
+
+VERİ KAYNAKLARI & LİSANS
+- Sağlanacak türler: dialogues, persona-chat, QA, FAQ/customer-support, empathetic dialogs, subtitle replikleri (kısa), bilgi parçacıkları, intent/instruction pairs. En az 5 tür, tercihen 7–10.
+- Kaynak: öncelikle **Türkçe** datasetler. Türkçe yetersizse güvenli çeviri (ör. `Helsinki-NLP/opus-mt-en-tr` veya benzeri açık HF modelleri) kullan. Her kaynak için `source_name, url, licence` kaydet.
+- Her datasetten örnekleme: büyük kaynaklar için max 20.000 çift; Replit kısıtlanırsa 2.000–5.000 aralığına çek.
+- Telifli veya uzun pasajlı içerikler tespit edilirse çıkartılacak; provenance `license_and_provenance.txt`'e kaydedilecek.
+
+GİRİŞ FORMATI & ÖZEL TOKENLAR
+- Eğitim veri satırları tek satır / tek örnek biçiminde olmalı:  
+  `<|user|> {kullanıcı_metni} <|sep|> <|bot|> {bot_metni} <|endoftext|>`
+- Özel tokenlar veri içinde düz metin olarak korunacak. Tokenizer bu tokenları `additional_special_tokens` olarak alacak.
+
+ÖN İŞLEME (temizleme, anonimleştirme, etiketleme)
+1. Satır doğrulama: token eksik satırlar atılır ve `bad_lines.log`'a kaydedilir.
+2. Temizleme: HTML/URL/kaçış karakterleri temizle, URL'leri `[URL]` ile maskele, fazla whitespace normalize et.
+3. PII: telefon, email, TC, kredi kartı regex ile tespit edilip `[KİŞİSEL_VERİ]` ile anonimleştir. Her vaka `pii_log.csv`'e kaydedilir.
+4. Kısa/uzun sınırı: `user` veya `bot` > 1024 token ise özetle veya kırp; kırpmada anlamı koruyacak şekilde özetleme tercih et.
+5. Kategori etiketleme: her örnek `category` = dialog|qa|faq|empathetic|support|subtitle|instruction gibi etiketlenir ve metadata’da saklanır.
+6. Near-duplicate detection: hash + embedding benzerliği ile %90+ benzerleri belirle; gereğinde dedupe et.
+
+TÜRKÇE ÇEVİRİ VE AUGMENT (paraphrase & variant üretimi)
+- Öncelik: Türkiye dilinde doğrudan veri. Yetersizse güvenilir MT ile çeviri uygula; `translation_log.txt`'e hangi model/servis kullanıldığı yazılacak.
+- Her orijinal çift için **en az** 2 varyant üret: 1 `similar` (paraphrase, embedding similarity 0.70–0.90) ve 1 `novel` (yenilikçi, similarity <0.60). İmkan varsa 2+2 üret.
+- Varyant türleri: paraphrase, formal/informal, extended (uzun empatik), concise (kısa), follow-up question eklenmiş.
+- Empatik / hassas içerikler için özel augment: empatik tonlar, yönlendirici öneriler (uzman önerisi gibi) eklenir; tehlikeli yönlendirmeler yok.
+- Her varyant metadata: `variant_type`, `register`, `similarity_score`, `source_id` içerir.
+
+EĞİTİM STRATEJİSİ — CURRICULUM & FINE-TUNING
+- Curriculum aşamaları:
+  1. Warm-up: yüksek kaliteli küçük Türkçe subset (~5k) ile 1 epoch.
+  2. Core dialogs: dialog, persona, empathetic setleri 2–3 epoch.
+  3. QA/knowledge: QA/FAQ setleri ile adaptasyon.
+  4. Mixing & final fine-tune: tüm veri ile kısa fine-tune; `best_model` validation metric’e göre seçilir.
+- Başlangıç hiperparametre (ortam algılayıp küçültecek):
+  - epochs per stage: 1–3 (ilk iterasyonlar kısa)
+  - per_device_batch_size: 4 (CPU) / 8 (GPU); gradient_accumulation_steps: 2
+  - lr: 5e-5, weight_decay: 0.01, max_seq_len: 256–512
+  - checkpoint: her 500 adımda, save_total_limit=3
+- Checkpointing ve map:
+  - final `chatbot_model/` ve `models/best/` klasörleri oluşturulacak.
+
+BAŞARI KRİTERLERİ & EARLY STOP
+- Validation perplexity plateau (en az 3 checkpoint boyunca anlamlı düşüş yok) → dur.
+- Embedding cosine similarity (user→model reply vs reference) ortalaması ≥ 0.82 → hedef eşik (ayarlanabilir).
+- Human-in-the-loop pass rate ≥ %85 (random 200 örnek). Eğer sağlanmazsa ek veri/iteration öner.
+- Maksimum epochs limiti: 10 (00: compute/time limit reach ise dur).
+
+FEEDBACK LOOP: UI + Geri Bildirim (👍/👎)
+- UI: her bot cevabının yanında `👍 İyi` / `👎 Kötü` butonları, kısa neden etiketleri ve `Regenerate` seçeneği.
+- Pozitif feedback: `feedback/positive.csv` (id,timestamp,user_hash,history,user_msg,bot_reply,model_version,confidence,category,variant_type,register)
+  - Pozitifler `training_queue/online/`'a düştüğünde (küçük batch'ler ile) online mini-fine-tune veya haftalık batch-retrain için kullan.
+- Negatif feedback: `feedback/negative.csv` kaydı; sistem 3 otomatik regeneration denemesi yapar; başarısız olursa `human_review/` kuyruğuna gönder.
+- Regeneration denemeleri:
+  - A: temperature=0.4, top_p=0.9
+  - B: temperature=0.8, top_p=0.95
+  - C: diverse beam + nucleus
+- Her deneme candidate olarak `candidates/`'a kaydedilir; sonuçlar `regeneration_log.csv`'e yazılır.
+- 3 denemede onay yoksa `human_review/`'e atılır; insan düzenlemesi sonrasında `production_train/`'e eklenir.
+
+“ASLA PASİF” KURALI — “Anlamadım” yok
+- Model hiçbir koşulda sadece “Anlamadım” veya yalnızca “Açıklar mısınız?” demeyecek.
+- Eğer netlik eksikse: model **tam, yardımcı, tahmine dayalı** bir cümle kuracak + kısa bir takip-soru veya doğrulama önerisi (ör. “Bunu mu kastettiniz: …; eğer farklıysanız şu detayı verin.”).
+- Gerçek-dünya doğrulaması gerekiyorsa model tahmin sunar + “doğrulama önerisi” ekler.
+
+“SİMİLAR” ve “NOVEL” VARYANT KURALLARI
+- Similar: embedding cosine 0.70–0.90, semantic korunacak; kelime/söz dizimi farklı.
+- Novel: similarity <0.60, esinlenilmiş ama yeni içerik ekleyen; gerçek iddialar kaynaklı veya doğrulanmalı ibaresi içerir.
+- Diversity kontrolü: distinct-n ölçütleri ve n-gram tekrarı engellenir.
+
+KENDİNDEN EKLEME (YARATICILIK)
+- Model, varyant yaratırken 1–2 cümlelik güvenli ekleme yapabilir (ör. kısa örnek, öneri, açıklama), ama:
+  - Gerçek-dünya iddiası varsa kaynağı veya “doğrulayın” ibaresini koysun.
+  - Hayali PII üretmesin; kişisel/savunucu iddialardan kaçınsın.
+  - Maksimum ekleme uzunluğu: +2 cümle; toplam cevap genelde 3–6 cümleyi aşmasın.
+
+SAFETY & MODERASYON
+- Otomatik toksisite filtresi (blacklist + basit classifier) uygula. Tespit edilen toksik örnekler `safety/safety_report.txt`'e gider.
+- Kritik alanlarda (tıp, hukuk, finans): model öneri sunar; prescriptive söylemler insan-onayı gerektirir.
+- PII leakage testleri periyodik olarak çalıştırılacak.
+
+ACTIVE LEARNING & HUMAN-IN-THE-LOOP
+- Uncertain predictions sampling: modelin belirsiz (low confidence/high entropy) çıktıları topla ve `human_review/`'e sırala (örnek sayısı: 500 per cycle).
+- Human edits → `post_edit/` datasetine eklenir ve sonraki fine-tune döngüsünde önceliklendirilir.
+
+EVALUATION METRIKLERİ
+- Otomatik: validation perplexity, BLEU/ROUGE (QA özel), embedding cosine similarity, distinct-n, toxicity rate.
+- İnsan: 5-puanlı skala: relevance, adequacy, safety, fluency. Hedef ≥ 4.2/5.
+- KPI’lar: `good_rate` (👍/total) hedef başlangıç %60 → uzun vadede %85; `regeneration_success_rate` hedef %70+.
+
+DEPLOYMENT — API & WEB UI (tasarım kriterleri, kod değil)
+- API: Flask/FastAPI; endpoints: `/api/chat` (POST {message, history} → {reply, history, confidence, variant_type, reason}), `/api/health`, `/api/metrics`.
+- Web UI: AnaSayfa + Sohbet sayfası; responsive, koyu tema, kullanıcı mesajı sağ, bot sol; her cevap altında `Güven`, `Variant`, `Neden` gösterimi; `👍/👎` butonları ve `Regenerate`.
+- Rate limiting: IP/user bazlı (örn. 60 req/dk) uygulanacak.
+- LocalStorage: conversation history client-side; server-side oturum opsiyonel.
+
+LOGLAMA & ARTEFAKTLAR (zorunlu dosyalar üretilecek)
+- `data/combined_dialogs_tr_v1.txt` (final training lines)
+- `data/meta/combined_meta_v1.csv` (id, source, provenance, variant_type, register, pii_flag, category, similarity)
+- `data/translation_log.txt`
+- `data/pii_log.csv`
+- `feedback/positive.csv`, `feedback/negative.csv`
+- `training_queue/online/` (json örnekleri)
+- `human_review/{batch}.csv`
+- `candidates/` (regeneration candidates)
+- `regeneration_log.csv`
+- `models/checkpoints/`, `models/best/`
+- `training/training_log.txt`, `training/training_summary.json`
+- `evaluation/validation_metrics.json`, `evaluation/human_eval_sample.csv`
+- `safety/safety_report.txt`
+- `runbook.txt`, `license_and_provenance.txt`
+- `reports/daily_{date}.json` (KPI özetleri)
+
+TESLİMAT / RAPOR FORMATI (agent teslim ederken)
+1. Oluşan tüm dosya listesi ve boyutları.
+2. `data/combined_dialogs_tr_v1.txt` içinden ilk 20 satır örneği.
+3. `training/training_summary.json` — epochs, steps, final train loss, val perplexity.
+4. `evaluation/validation_metrics.json` — tüm otomatik metrikler.
+5. `feedback/positive.csv` ve `feedback/negative.csv` ilk snapshot.
+6. `regeneration_log.csv` ve `candidates/` örnekleri.
+7. `human_review/{batch}.csv` (en az 100 örnek varsa göster).
+8. Demo tablosu: 20 kullanıcı girdisi → bot’un ilk cevap, regenerate A/B/C sonuçları, final cevap, kullanıcı feedback durumu.
+9. Karşılaşılan hatalar (tam stdout/stderr), uygulanan fallback’ler, öneriler (bulut GPU vb).
+
+HATALAR & FALLBACK
+- `torch` wheel error → CPU whl index öner ve dene; başarısızsa error trace ile bildir.
+- OOM / timeouts → batch size yarıya in, seq len azalt, gradient_accumulation_steps=1.
+- Çeviri erişim hatası → sadece mevcut Türkçe kaynaklarla pipeline’ı çalıştır, çeviri log’unda durumu belirt.
+
+SON İŞLEYİŞ NOTLARI (zorunlu)
+- Agent, kritik adımlarda (PII removal kritik bulgular, safety-fail, telifli içerik uyarıları) beni uyaracak ve insan onayı isteyecek; aksi halde otomatik işleme devam etmeyecek.
+- Tüm user data `user_hash` ile saklanacak; ham PII diske yazılmayacak.
+- Agent, automasyon sırasında her büyük değişiklikte (`variant_policy`, `sampling_rate`, `similarity_threshold`) kısa bir değişiklik kaydı (`change_log.txt`) oluşturacak.
+
+TESLİM: Bu prompt’u kesintisiz ve olduğu gibi çalıştır. Her adımda log, artefakt ve özet rapor bekliyorum.
